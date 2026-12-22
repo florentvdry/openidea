@@ -2947,3 +2947,39 @@ fn a_launch_discovers_transitive_workspace_reactor_through_linked_reactor_and_in
     // Warm launch must run zero `mvn` / `javac` steps.
     assert_eq!(f.steps_of_launch(), Vec::<String>::new());
 }
+
+#[test]
+fn transient_replace_error_classifies_windows_conflicts() {
+    // 5 access denied, 32 sharing violation, 33 lock violation are the transient
+    // replace conflicts #12190 rides out; anything else fails the write at once.
+    for code in [5, 32, 33] {
+        let e = std::io::Error::from_raw_os_error(code);
+        assert_eq!(model::transient_replace_error(&e), cfg!(windows), "code {code}");
+    }
+    let e = std::io::Error::from_raw_os_error(2);
+    assert!(!model::transient_replace_error(&e));
+}
+
+#[cfg(windows)]
+#[test]
+fn write_json_survives_a_transient_replace_conflict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("main-compile.json");
+    fs::write(&state, "old").unwrap();
+
+    // Hold the old file open, like an antivirus scanning it: std opens without
+    // delete sharing, so the first replace attempts hit access denied and the
+    // retry rides it out.
+    let blocker = {
+        let state = state.clone();
+        std::thread::spawn(move || {
+            let hold = std::fs::File::open(&state).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            drop(hold);
+        })
+    };
+    model::write_json(&state, &"ok").unwrap();
+    blocker.join().unwrap();
+    let text = fs::read_to_string(&state).unwrap();
+    assert!(text.contains("ok"), "{text}");
+}

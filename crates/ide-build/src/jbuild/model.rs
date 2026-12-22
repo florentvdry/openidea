@@ -233,8 +233,31 @@ pub(super) fn write_json(path: &Path, value: &impl Serialize) -> IdeResult<()> {
     fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(file.as_file_mut(), value).map_err(|e| IdeError::internal(e.to_string()))?;
-    file.persist(path).map_err(|e| IdeError::from(e.error))?;
-    Ok(())
+    persist_with_retry(file, path)
+}
+
+/// Transient errors that block replacing a file on Windows: antivirus, indexer or
+/// another window holding the old file for a moment (5 access denied, 32 sharing
+/// violation, 33 lock violation).
+pub(super) fn transient_replace_error(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33))
+}
+
+/// Replace `path` with the temp file, riding out transient replace conflicts with
+/// a bounded backoff instead of failing the whole write (#12190).
+fn persist_with_retry(mut file: tempfile::NamedTempFile, path: &Path) -> IdeResult<()> {
+    const ATTEMPTS: usize = 6;
+    for attempt in 1..=ATTEMPTS {
+        match file.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if transient_replace_error(&e.error) && attempt < ATTEMPTS => {
+                file = e.file;
+                std::thread::sleep(Duration::from_millis(50 * attempt as u64));
+            }
+            Err(e) => return Err(IdeError::from(e.error)),
+        }
+    }
+    unreachable!("the last attempt returns")
 }
 
 /// Whether the generated source roots the model lists still exist: `mvn clean` removes them.
